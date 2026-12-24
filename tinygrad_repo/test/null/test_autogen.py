@@ -1,10 +1,9 @@
 import ctypes, struct, subprocess, tempfile, unittest
-from tinygrad.helpers import OSX, WIN
+from tinygrad.helpers import OSX
 from tinygrad.runtime.support.c import DLL, record, Field
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.autogen import gen
 
-@unittest.skipIf(WIN, "doesn't compile on windows")
 class TestC(unittest.TestCase):
   def compile(self, src):
     with tempfile.NamedTemporaryFile(suffix=".so") as f:
@@ -322,7 +321,6 @@ class TestC(unittest.TestCase):
     self.assertEqual(result, 43)  # 42 + 1
 
 @unittest.skipIf(OSX and ('MTLCompiler' in DLL._loaded_ or 'llvm' in DLL._loaded_), "libclang can't be loaded after MTLCompiler or llvm on OSX")
-@unittest.skipIf(WIN, "doesn't compile on windows")
 class TestAutogen(unittest.TestCase):
   def run_gen(self, contents):
     with tempfile.NamedTemporaryFile(mode='w', suffix='.h') as f:
@@ -334,6 +332,18 @@ class TestAutogen(unittest.TestCase):
       namespace = {}
       exec(generated_code, namespace)
       return namespace
+
+  def test_macros_between_broken_definitions(self):
+    ns = self.run_gen("""
+      #define NAME(x) { x, #x }
+      #define AFTER 256
+      #define NAME2(x) { x, #x }
+      #define NEXT (AFTER + 1)
+    """)
+    self.assertNotIn('NAME', ns)
+    self.assertNotIn('NAME2', ns)
+    self.assertEqual(ns['AFTER'], 256)
+    self.assertEqual(ns['NEXT'], 257)
 
   def test_packed_structs(self):
     ns = self.run_gen("""

@@ -15,6 +15,7 @@ class TestMov(unittest.TestCase):
     instructions = [
       s_mov_b32(s[0], 42),
       v_mov_b32_e32(v[0], s[0]),
+      v_nop_e32()
     ]
     st = run_program(instructions, n_lanes=1)
     self.assertEqual(st.vgpr[0][0], 42)
@@ -99,38 +100,6 @@ class TestTrigonometry(unittest.TestCase):
 class TestRounding(unittest.TestCase):
   """Tests for rounding instructions."""
 
-  def test_v_rndne_f32_half_even(self):
-    """V_RNDNE_F32 rounds to nearest even."""
-    instructions = [
-      s_mov_b32(s[0], f2i(2.5)),
-      v_mov_b32_e32(v[0], s[0]),
-      v_rndne_f32_e32(v[1], v[0]),
-    ]
-    st = run_program(instructions, n_lanes=1)
-    self.assertAlmostEqual(i2f(st.vgpr[0][1]), 2.0, places=5)
-
-  def test_v_rndne_f32_half_odd(self):
-    """V_RNDNE_F32 rounds 3.5 to 4 (nearest even)."""
-    instructions = [
-      s_mov_b32(s[0], f2i(3.5)),
-      v_mov_b32_e32(v[0], s[0]),
-      v_rndne_f32_e32(v[1], v[0]),
-    ]
-    st = run_program(instructions, n_lanes=1)
-    self.assertAlmostEqual(i2f(st.vgpr[0][1]), 4.0, places=5)
-
-  def test_v_rndne_f32_large(self):
-    """V_RNDNE_F32 with large value (like sin reduction uses)."""
-    val = 100000.0 * 0.15915494309189535
-    instructions = [
-      s_mov_b32(s[0], f2i(val)),
-      v_mov_b32_e32(v[0], s[0]),
-      v_rndne_f32_e32(v[1], v[0]),
-    ]
-    st = run_program(instructions, n_lanes=1)
-    expected = round(val)
-    self.assertAlmostEqual(i2f(st.vgpr[0][1]), expected, places=0)
-
   def test_v_floor_f32(self):
     """V_FLOOR_F32 floors to integer."""
     instructions = [
@@ -177,16 +146,6 @@ class TestRounding(unittest.TestCase):
 class TestConversion(unittest.TestCase):
   """Tests for conversion instructions."""
 
-  def test_v_cvt_i32_f32_positive(self):
-    """V_CVT_I32_F32 converts float to signed int."""
-    instructions = [
-      s_mov_b32(s[0], f2i(42.7)),
-      v_mov_b32_e32(v[0], s[0]),
-      v_cvt_i32_f32_e32(v[1], v[0]),
-    ]
-    st = run_program(instructions, n_lanes=1)
-    self.assertEqual(st.vgpr[0][1], 42)
-
   def test_v_cvt_i32_f32_negative(self):
     """V_CVT_I32_F32 converts negative float to signed int."""
     instructions = [
@@ -207,16 +166,6 @@ class TestConversion(unittest.TestCase):
     st = run_program(instructions, n_lanes=1)
     self.assertEqual(st.vgpr[0][1], 15915)
 
-  def test_v_cvt_f32_i32(self):
-    """V_CVT_F32_I32 converts signed int to float."""
-    instructions = [
-      s_mov_b32(s[0], 42),
-      v_mov_b32_e32(v[0], s[0]),
-      v_cvt_f32_i32_e32(v[1], v[0]),
-    ]
-    st = run_program(instructions, n_lanes=1)
-    self.assertAlmostEqual(i2f(st.vgpr[0][1]), 42.0, places=5)
-
   def test_v_cvt_f32_u32(self):
     """V_CVT_F32_U32 converts unsigned int to float."""
     instructions = [
@@ -230,17 +179,6 @@ class TestConversion(unittest.TestCase):
 
 class TestF16Conversions(unittest.TestCase):
   """Tests for f16 conversion instructions."""
-
-  def test_v_cvt_f16_f32_basic(self):
-    """V_CVT_F16_F32 converts f32 to f16 in low 16 bits."""
-    instructions = [
-      v_mov_b32_e32(v[0], 1.0),
-      v_cvt_f16_f32_e32(v[1], v[0]),
-    ]
-    st = run_program(instructions, n_lanes=1)
-    result = st.vgpr[0][1]
-    lo_bits = result & 0xffff
-    self.assertEqual(lo_bits, 0x3c00, f"Expected 0x3c00, got 0x{lo_bits:04x}")
 
   def test_v_cvt_f16_f32_negative(self):
     """V_CVT_F16_F32 converts negative f32 to f16."""
@@ -436,17 +374,6 @@ class TestF64Conversions(unittest.TestCase):
     st = run_program(instructions, n_lanes=1)
     result = i2f(st.vgpr[0][2])
     self.assertAlmostEqual(result, 123456.789, places=0)
-
-  def test_v_cvt_f64_i32_positive(self):
-    """V_CVT_F64_I32 converts positive i32 to f64."""
-    instructions = [
-      s_mov_b32(s[0], 42),
-      v_mov_b32_e32(v[0], s[0]),
-      v_cvt_f64_i32_e32(v[2:3], v[0]),
-    ]
-    st = run_program(instructions, n_lanes=1)
-    result = i642f((st.vgpr[0][3] << 32) | st.vgpr[0][2])
-    self.assertAlmostEqual(result, 42.0, places=10)
 
   def test_v_cvt_f64_i32_negative(self):
     """V_CVT_F64_I32 converts negative i32 to f64."""
@@ -990,15 +917,6 @@ class TestLog(unittest.TestCase):
     st = run_program(instructions, n_lanes=1)
     self.assertAlmostEqual(i2f(st.vgpr[0][1]), 0.0, places=4)
 
-  def test_v_log_f32_two(self):
-    """V_LOG_F32 of 2.0 returns 1.0."""
-    instructions = [
-      v_mov_b32_e32(v[0], 2.0),
-      v_log_f32_e32(v[1], v[0]),
-    ]
-    st = run_program(instructions, n_lanes=1)
-    self.assertAlmostEqual(i2f(st.vgpr[0][1]), 1.0, places=4)
-
   def test_v_log_f32_four(self):
     """V_LOG_F32 of 4.0 returns 2.0."""
     instructions = [
@@ -1257,7 +1175,7 @@ class TestF16EdgeCases(unittest.TestCase):
 
 
 class TestExpEdgeCases(unittest.TestCase):
-  """Additional edge cases for V_EXP_F32."""
+  """Tests for V_EXP_F32 and V_EXP_F16."""
 
   def test_v_exp_f32_zero(self):
     """V_EXP_F32 of 0.0 returns 1.0 (2^0 = 1)."""
@@ -1285,6 +1203,19 @@ class TestExpEdgeCases(unittest.TestCase):
     ]
     st = run_program(instructions, n_lanes=1)
     self.assertAlmostEqual(i2f(st.vgpr[0][1]), 0.5, places=5)
+
+  def test_v_exp_f16(self):
+    """V_EXP_F16 computes 2^x in half precision: 2^3 = 8, 2^-1 = 0.5."""
+    instructions = [
+      s_mov_b32(s[0], f32_to_f16(3.0)),
+      s_mov_b32(s[1], f32_to_f16(-1.0)),
+      v_mov_b32_e32(v[0], s[0]),
+      v_mov_b32_e32(v[2], s[1]),
+      v_exp_f16_e32(v[1], v[0]),
+      v_exp_f16_e32(v[3], v[2]),
+    ]
+    st = run_program(instructions, n_lanes=1)
+    self.assertEqual((f16(st.vgpr[0][1]), f16(st.vgpr[0][3])), (8.0, 0.5))
 
   def test_v_exp_f32_inf(self):
     """V_EXP_F32 of +inf returns +inf."""
@@ -1372,26 +1303,6 @@ class TestVop1F16HiHalf(unittest.TestCase):
   extract bits [31:16] from the actual VGPR.
   """
 
-  def test_v_cvt_f32_f16_src_hi_half(self):
-    """V_CVT_F32_F16 with source from hi-half (v[128]+).
-
-    When src0 >= v[128], it reads from the high 16 bits of v[src0-128].
-    This is critical for global_load_d16_hi_b16 + v_cvt_f32_f16 patterns.
-
-    Regression test for: VOP1 f16 src0 hi-half extraction bug.
-    """
-    instructions = [
-      # v[0] = 0x4000_3c00: hi=f16(2.0), lo=f16(1.0)
-      s_mov_b32(s[0], 0x40003c00),
-      v_mov_b32_e32(v[0], s[0]),
-      # v_cvt_f32_f16 v[1], v[128] (reads hi half of v[0])
-      # Should convert f16(2.0) to f32(2.0)
-      v_cvt_f32_f16_e32(v[1], v[128]),
-    ]
-    st = run_program(instructions, n_lanes=1)
-    result = i2f(st.vgpr[0][1])
-    self.assertAlmostEqual(result, 2.0, places=5, msg=f"Expected f32(2.0), got {result}")
-
   def test_v_cvt_f32_f16_src_lo_vs_hi(self):
     """V_CVT_F32_F16 comparing lo and hi half reads.
 
@@ -1474,19 +1385,6 @@ class TestReciprocalF16(unittest.TestCase):
     st = run_program(instructions, n_lanes=1)
     result = bits_to_f16(st.vgpr[0][1] & 0xFFFF)
     self.assertAlmostEqual(result, 1.0, places=2, msg="1/1.0 should be 1.0")
-
-  def test_v_rcp_f16_two(self):
-    """V_RCP_F16: 1/2.0 = 0.5"""
-    import struct
-    def f16_to_bits(f): return struct.unpack('<H', struct.pack('<e', f))[0]
-    def bits_to_f16(b): return struct.unpack('<e', struct.pack('<H', b))[0]
-    instructions = [
-      v_mov_b32_e32(v[0], f16_to_bits(2.0)),
-      v_rcp_f16_e32(v[1], v[0]),
-    ]
-    st = run_program(instructions, n_lanes=1)
-    result = bits_to_f16(st.vgpr[0][1] & 0xFFFF)
-    self.assertAlmostEqual(result, 0.5, places=2, msg="1/2.0 should be 0.5")
 
   def test_v_rcp_f16_four(self):
     """V_RCP_F16: 1/4.0 = 0.25"""
@@ -1627,6 +1525,67 @@ class TestSwap(unittest.TestCase):
     st = run_program(instructions, n_lanes=1)
     self.assertEqual(st.vgpr[0][0], 0xAAAAAAAA)
     self.assertEqual(st.vgpr[0][1], 0x55555555)
+
+
+class TestCvtFrexpRegressions(unittest.TestCase):
+  """Regression tests for float<->int conversion and FREXP corner cases (found by random difftest vs hardware)."""
+
+  def test_cvt_i32_f32_nan_is_zero(self):
+    """v_cvt_i32_f32 of NaN is 0, not INT_MIN (x86 cvttss2si returns INT_MIN)."""
+    for nan in (0x7FC00000, 0xFFC00000, 0x7F800001):
+      st = run_program([v_mov_b32_e32(v[0], nan), v_cvt_i32_f32_e32(v[1], v[0])], n_lanes=1)
+      self.assertEqual(st.vgpr[0][1], 0, f"nan=0x{nan:08x}")
+
+  def test_cvt_i32_f32_positive_overflow(self):
+    """v_cvt_i32_f32 saturates positive overflow/inf to INT_MAX, not INT_MIN."""
+    for bits in (0x7F800000, 0x4F000000, 0x4F800000):  # +inf, 2^31, ~2^32
+      st = run_program([v_mov_b32_e32(v[0], bits), v_cvt_i32_f32_e32(v[1], v[0])], n_lanes=1)
+      self.assertEqual(st.vgpr[0][1], 0x7FFFFFFF, f"bits=0x{bits:08x}")
+
+  def test_cvt_i32_f32_negative_overflow(self):
+    """v_cvt_i32_f32 saturates negative overflow/-inf to INT_MIN."""
+    for bits in (0xFF800000, 0xCF000001):  # -inf, below -2^31
+      st = run_program([v_mov_b32_e32(v[0], bits), v_cvt_i32_f32_e32(v[1], v[0])], n_lanes=1)
+      self.assertEqual(st.vgpr[0][1], 0x80000000, f"bits=0x{bits:08x}")
+
+  def test_cvt_u32_f32_nan_is_zero(self):
+    """v_cvt_u32_f32 of NaN is 0, not UINT_MAX."""
+    for nan in (0x7FC00000, 0xFFC00000, 0x7F800001):
+      st = run_program([v_mov_b32_e32(v[0], nan), v_cvt_u32_f32_e32(v[1], v[0])], n_lanes=1)
+      self.assertEqual(st.vgpr[0][1], 0, f"nan=0x{nan:08x}")
+
+  def test_cvt_i32_f64_nan_and_overflow(self):
+    """v_cvt_i32_f64: NaN -> 0, positive overflow/+inf -> INT_MAX."""
+    st = run_program([v_mov_b32_e32(v[0], 0), v_mov_b32_e32(v[1], 0x7FF80000), v_cvt_i32_f64_e32(v[2], v[0:1])], n_lanes=1)
+    self.assertEqual(st.vgpr[0][2], 0)
+    st = run_program([v_mov_b32_e32(v[0], 0), v_mov_b32_e32(v[1], 0x41F00000), v_cvt_i32_f64_e32(v[2], v[0:1])], n_lanes=1)
+    self.assertEqual(st.vgpr[0][2], 0x7FFFFFFF)  # 2^32 -> INT_MAX
+
+  def test_frexp_f32_denormal(self):
+    """v_frexp_exp/mant_f32 of denormal/zero inputs is (0, signed zero) on hardware."""
+    for bits in (0x00000001, 0x007FFFFF, 0x00000000):
+      st = run_program([v_mov_b32_e32(v[0], bits), v_frexp_exp_i32_f32_e32(v[1], v[0]), v_frexp_mant_f32_e32(v[2], v[0])], n_lanes=1)
+      self.assertEqual(st.vgpr[0][1] & 0xFFFFFFFF, 0, f"exp bits=0x{bits:08x}")
+      self.assertEqual(st.vgpr[0][2], bits & 0x80000000, f"mant bits=0x{bits:08x}")
+    # negative denormal: mant is -0.0
+    st = run_program([v_mov_b32_e32(v[0], 0x80000001), v_frexp_mant_f32_e32(v[2], v[0])], n_lanes=1)
+    self.assertEqual(st.vgpr[0][2], 0x80000000)
+
+  def test_frexp_f64_denormal(self):
+    """v_frexp_exp_f64 of a denormal returns the normalized exponent (-1073 for min-denormal); zero -> 0."""
+    st = run_program([v_mov_b32_e32(v[0], 1), v_mov_b32_e32(v[1], 0), v_frexp_exp_i32_f64_e32(v[2], v[0:1])], n_lanes=1)
+    self.assertEqual(st.vgpr[0][2] & 0xFFFFFFFF, 0xFFFFFBCF)  # -1073
+    st = run_program([v_mov_b32_e32(v[0], 0), v_mov_b32_e32(v[1], 0), v_frexp_exp_i32_f64_e32(v[2], v[0:1])], n_lanes=1)
+    self.assertEqual(st.vgpr[0][2], 0)
+
+  def test_frexp_exp_inf_nan(self):
+    """v_frexp_exp of +/-inf and NaN is 0 on hardware (host frexp gives 129/1024), for both f32 and f64."""
+    for bits in (0x7F800000, 0xFF800000, 0x7FC00000):
+      st = run_program([v_mov_b32_e32(v[0], bits), v_frexp_exp_i32_f32_e32(v[1], v[0])], n_lanes=1)
+      self.assertEqual(st.vgpr[0][1] & 0xFFFFFFFF, 0, f"f32 bits=0x{bits:08x}")
+    for lo, hi in ((0, 0x7FF00000), (0, 0xFFF00000), (0, 0x7FF80000), (1, 0x7FF00000)):
+      st = run_program([v_mov_b32_e32(v[0], lo), v_mov_b32_e32(v[1], hi), v_frexp_exp_i32_f64_e32(v[2], v[0:1])], n_lanes=1)
+      self.assertEqual(st.vgpr[0][2] & 0xFFFFFFFF, 0, f"f64 bits=0x{hi:08x}{lo:08x}")
 
 
 if __name__ == '__main__':

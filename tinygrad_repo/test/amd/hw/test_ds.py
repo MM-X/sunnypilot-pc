@@ -5,7 +5,44 @@ Includes: ds_store_b32, ds_load_b32, ds_store_2addr_*, ds_load_2addr_*,
           ds_inc_*, ds_dec_*, ds_cmpstore_*, ds_storexchg_*
 """
 import unittest
+import tinygrad.runtime.autogen.amd.cdna.ins as cdna
+from test.amd.hw.test_cdna_vop3 import run_cdna_lanes
 from test.amd.hw.helpers import *
+
+class TestDSSwizzle(unittest.TestCase):
+  def test_modes_and_overlapping_registers(self):
+    for offset in (0x041f, 0x401f, 0x7c1f, 0x00a0, 0x801b, 0xc020, 0xc420, 0xc021, 0xe000, 0xe010, 0xe01f):
+      for dst in (0, 1):
+        with self.subTest(offset=hex(offset), dst=dst):
+          st = run_program([
+            v_add_nc_u32_e32(v[0], 1, v[255]),
+            ds_swizzle_b32(vdst=v[dst], addr=v[0], offset0=offset & 255, offset1=offset >> 8),
+            s_waitcnt_lgkmcnt(sdst=NULL, simm16=0),
+          ], n_lanes=32)
+          self.assertEqual(sorted(st.vgpr[i][dst] for i in range(32)), [6]*32 if offset == 0x00a0 else list(range(1, 33)))
+
+  def test_inactive_sources_and_destinations(self):
+    st = run_program([
+      v_add_nc_u32_e32(v[0], 1, v[255]),
+      v_mov_b32_e32(v[1], 99),
+      s_mov_b32(EXEC_LO, 0x55555555),
+      ds_swizzle_b32(vdst=v[1], addr=v[0], offset0=0x1f, offset1=4),
+      s_waitcnt_lgkmcnt(sdst=NULL, simm16=0),
+      s_mov_b32(EXEC_LO, 0xffffffff),
+    ], n_lanes=32)
+    self.assertEqual([st.vgpr[i][1] for i in range(32)], [0, 99]*16)
+
+class TestCDNADSSwizzle(unittest.TestCase):
+  def test_modes(self):
+    # the source lane of lanes 0-7 for each mode of the ISA pseudocode
+    for offset, src in {0x041f: [1, 0, 3, 2, 5, 4, 7, 6],                  # bitmask: xor 1
+                        0x00a0: [5]*8,                                     # bitmask: or 5, broadcast
+                        0x801b: [3, 2, 1, 0, 7, 6, 5, 4],                  # quad permute: reversed
+                        0xc020: [1, 2, 3, 4, 5, 6, 7, 8],                  # rotate by 1
+                        0xe000: [0, 16, 8, 24, 4, 20, 12, 28]}.items():    # fft: bit reversed
+      with self.subTest(offset=hex(offset)):
+        out = run_cdna_lanes([cdna.ds_swizzle_b32(vdst=cdna.v[2], addr=cdna.v[255], offset0=offset & 255, offset1=offset >> 8), cdna.s_waitcnt(0)])
+        self.assertEqual(out[:8], src)
 
 class TestDS2Addr(unittest.TestCase):
   """Tests for DS_*_2ADDR instructions."""
@@ -584,6 +621,16 @@ class TestDSRegisterWidth(unittest.TestCase):
     self.assertEqual(st.vgpr[0][1], 0xDEADBEEF)
     self.assertEqual(st.vgpr[0][2], 0x11111111, "v2 should be untouched")
 
+  def test_ds_load_inactive_lane(self):
+    st = run_program([
+      v_mov_b32_e32(v[0], 0x40000000), # set lds base addr to 1GB
+      v_mov_b32_e32(v[1], 99),
+      s_mov_b32(EXEC_LO, 0), # all lanes are exec 0
+      ds_load_b64(addr=v[0], vdst=v[1:2]),
+      s_waitcnt_lgkmcnt(sdst=NULL, simm16=0),
+      s_mov_b32(EXEC_LO, 1),
+    ])
+    self.assertEqual(st.vgpr[0][1], 99)
 
 class TestDS2AddrStride64(unittest.TestCase):
   """Tests for DS_*_2ADDR_STRIDE64 (offset * 256 for B32, offset * 512 for B64)."""
@@ -789,7 +836,7 @@ class TestDsPermute(unittest.TestCase):
   def test_ds_bpermute_b32_identity(self):
     """DS_BPERMUTE_B32 with identity permutation (each lane reads from itself)."""
     instructions = [
-      v_mov_b32_e32(v[0], 0),  # addr = 0 (read from lane 0)
+      v_mov_b32_e32(v[0], 128),  # addr = 128 / 4 % 32 = 0 (read from lane 0)
       v_mov_b32_e32(v[1], 0xCAFEBABE),  # data in lane 0
       ds_bpermute_b32(v[2], v[0], v[1]),
       s_waitcnt_lgkmcnt(sdst=NULL, simm16=0),

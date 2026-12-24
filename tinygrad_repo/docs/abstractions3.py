@@ -11,7 +11,7 @@ X_train -= X_train.mean()
 # *****
 # 1. Define an MNIST model.
 
-from tinygrad import Tensor
+from tinygrad import Tensor, Context
 
 l1 = Tensor.kaiming_uniform(128, 784)
 l2 = Tensor.kaiming_uniform(10, 128)
@@ -24,28 +24,32 @@ l1n, l2n = l1.numpy(), l2.numpy()
 from tinygrad.nn.optim import SGD
 optim = SGD([l1, l2])
 
-Tensor.training = True
-X, Y = X_train[(samples:=Tensor.randint(128, high=X_train.shape[0]))], Y_train[samples]
-optim.zero_grad()
-model(X).sparse_categorical_crossentropy(Y).backward()
-optim.schedule_step()   # this will step the optimizer without running realize
+with Context(TRAINING=1):
+  X, Y = X_train[(samples:=Tensor.randint(128, high=X_train.shape[0]))], Y_train[samples]
+  optim.zero_grad()
+  model(X).sparse_categorical_crossentropy(Y).backward()
+  optim.schedule_step()   # this will step the optimizer without running realize
 
 # *****
-# 3. Create a schedule (linear uop).
+# 3. Export and compile to a linear uop of compiled calls.
 
 # The weight Tensors have been assigned to, but not yet realized. Everything is still lazy at this point
 # l1.uop and l2.uop define a computation graph
 
-from tinygrad.engine.realize import run_linear
-linear = Tensor.schedule_linear(l1, l2)
+# export gives the Tensors storage and returns the graph of stores into it as a function with no runtime state,
+# its EXTERNs are the storage (and bound Variables) listed in externs
+fn, externs = Tensor.export(l1, l2)
 
-print(f"The schedule contains {len(linear.src)} items.")
+# the compiler turns the function into a linear of compiled calls, it only sees fn and the targets in DEV
+linear = Tensor.compile(fn)
+
+print(f"The compiled linear contains {len(linear.src)} calls.")
 for call in linear.src: print(str(call)[:80])
 
 # *****
-# 4. Lower and run the schedule (linear uop).
+# 4. Run the compiled linear on the storage, it's linked first.
 
-run_linear(linear)
+Tensor.run(linear, externs)
 
 # *****
 # 5. Print the weight change

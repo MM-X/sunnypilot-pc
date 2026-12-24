@@ -1,18 +1,21 @@
 import unittest, math
+from unittest.mock import patch
 import z3
-from tinygrad.codegen.gpudims import get_grouped_dims, add_gpudims
-from tinygrad.uop.ops import UOp, Ops, KernelInfo, AxisType
+from tinygrad import Tensor, Device
+from tinygrad.codegen.gpudims import get_grouped_dims, group_gpudims, pm_range_to_special
+from tinygrad.uop.ops import UOp, Ops, KernelInfo, AxisType, graph_rewrite
 from tinygrad.uop.validate import uops_to_z3
 from tinygrad.dtype import dtypes
 from tinygrad.renderer import Renderer
-from tinygrad.helpers import flatten, dedup, Target
+from tinygrad.helpers import flatten, dedup, Target, Context
 
 class TestGroupedDims(unittest.TestCase):
   def _check_grouped_dims(self, prefix, dims, max_sizes, reverse, expected_sizes, assert_same_length=True):
-    idxs = get_grouped_dims(prefix, dims, max_sizes, reverse)
+    grouped = UOp.sink(*get_grouped_dims(prefix, dims, max_sizes, reverse))
+    idxs = graph_rewrite(grouped, pm_range_to_special).src
     loop_idxs = dedup(flatten([[y for y in x.toposort() if y.op is Ops.SPECIAL] for x in idxs]))
     loop_idxs = sorted(loop_idxs, key=lambda uop: uop.arg)
-    sizes = [x.src[0].arg for x in loop_idxs]
+    sizes = [x.src[0].val for x in loop_idxs]
     assert len(idxs) == len(dims), f"expected idxs to have same length as dims {len(dims)}, got {len(idxs)}"
     if assert_same_length:
       assert len(loop_idxs) == min(len(sizes), len(dims)), f"expected idxs to have length {min(len(sizes), len(dims))}, got {len(loop_idxs)}"
@@ -24,10 +27,10 @@ class TestGroupedDims(unittest.TestCase):
     total = math.prod(dims)
     specials = sorted(dedup(flatten([[y for y in x.toposort() if y.op is Ops.SPECIAL] for x in idxs])), key=lambda u: u.arg)
     # build flat index and primed flat (same expression with renamed SPECIALs)
-    flat = UOp.const(dtypes.weakint, 0)
+    flat = UOp.const(0)
     for i, idx in enumerate(idxs):
       flat = flat + idx * int(math.prod(dims[i+1:]))
-    flat_p = flat.substitute({s: UOp(Ops.SPECIAL, s.dtype, s.src, s.arg+"_p") for s in specials})
+    flat_p = flat.substitute({s: UOp(Ops.SPECIAL, src=s.src, arg=s.arg+"_p") for s in specials})
     solver = z3.Solver()
     [z3_flat, z3_flat_p] = uops_to_z3(solver, flat, flat_p)
     # bounds
@@ -88,19 +91,54 @@ class TestGroupedDims(unittest.TestCase):
     with self.assertRaises(RuntimeError):
       get_grouped_dims("gidx", (2,3,4,5,6), (16,16,16))
 
-  def test_grouped_direct_dims_are_special(self):
-    # when (2,3) are merged into 6, the unmerged dims (4,5) should map directly to SPECIAL ops (no div/mod)
+  def test_grouped_direct_dims_are_ranges(self):
+    # when (2,3) are merged into 6, the unmerged dims (4,5) should map directly to hardware ranges (no div/mod)
     idxs = get_grouped_dims("gidx", (2,3,4,5), (16,16,16), False)
-    assert idxs[2].op is Ops.SPECIAL, f"expected SPECIAL for direct-mapped dim, got {idxs[2].op}"
-    assert idxs[3].op is Ops.SPECIAL, f"expected SPECIAL for direct-mapped dim, got {idxs[3].op}"
+    assert idxs[2].op is Ops.RANGE, f"expected RANGE for direct-mapped dim, got {idxs[2].op}"
+    assert idxs[3].op is Ops.RANGE, f"expected RANGE for direct-mapped dim, got {idxs[3].op}"
+
+  def test_symbolic_dims_cross_launch_limit(self):
+    dim = UOp.variable("dim", 1, 4)
+    assert len(get_grouped_dims("gidx", (1, dim), (4, 3))) == 2
 
   def test_global_prod_max(self):
     g, l = UOp.range(256, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
-    sink = UOp(Ops.PARAM, dtypes.float.ptr(), (), 0).index(g + l).store(UOp.const(dtypes.float, 1.0)).end(g, l).sink(arg=KernelInfo())
+    sink = UOp.param(0, dtypes.float, 512).index(g + l).store(UOp.const(1.0)).end(g, l).sink(arg=KernelInfo())
     class R(Renderer): global_max, local_max, global_prod_max = (256, 256, 256), (128, 128, 128), (128, 128, 128)
-    specials = [u for u in add_gpudims(R(Target()), sink).toposort() if u.op is Ops.SPECIAL]
+    grouped = group_gpudims(R(Target()), sink)
+    specials = [u for u in graph_rewrite(grouped, pm_range_to_special).toposort() if u.op is Ops.SPECIAL]
     self.assertGreater(len([s for s in specials if "lidx" in s.arg]), 1)
     self.assertGreater(len([s for s in specials if "gidx" in s.arg]), 1)
+
+  def test_execute_grouped_dims(self):
+    ren = Device["PYTHON"].renderer
+    # Direct mapping, merging four logical dimensions, and splitting oversized dimensions.
+    for global_shape, local_shape in [((3,), (2,)), ((3,3,3), (2,)), ((2,3,2,2), (2,3,2,2)), ((32,), (16,))]:
+      with self.subTest(global_shape=global_shape, local_shape=local_shape):
+        dims = global_shape+local_shape+(2,)
+        def kernel(out):
+          # Reuse ids across axis types; global ids may also be permuted onto identical hardware ranges.
+          ranges = [UOp.range(s, i, t) for t,shape in [(AxisType.GLOBAL, global_shape), (AxisType.LOCAL, local_shape),
+                                                     (AxisType.LOOP, (2,))] for i,s in enumerate(shape)]
+          idx = sum(r*math.prod(dims[i+1:]) for i,r in enumerate(ranges))
+          return out[idx].store(idx*3+7).end(*ranges).sink(arg=KernelInfo(opts_to_apply=()))
+        out = Tensor.full((math.prod(dims),), -1, device="PYTHON").contiguous().realize()
+        with patch.object(ren, "global_max", (8,4,4)), patch.object(ren, "local_max", (8,4,4)), Context(CAPTURE_PROCESS_REPLAY=0):
+          self.assertEqual(out.custom_kernel(fxn=kernel)[0].tolist(), [i*3+7 for i in range(math.prod(dims))])
+
+  def test_grouped_mask_ranges(self):
+    g, l = UOp.range(3, 0, AxisType.GLOBAL), UOp.range(2, 5, AxisType.LOCAL)
+    sink = UOp.param(0, dtypes.int, 3)[g].store((g+l).cast(dtypes.int)).end(g, l).sink(arg=KernelInfo())
+    grouped = group_gpudims(Device["PYTHON"].renderer, sink)
+    self.assertEqual({r.arg for r in grouped.toposort() if r.op is Ops.RANGE}, {(AxisType.GLOBAL, 0), (AxisType.LOCAL, 0)})
+
+  def test_upcast_same_id_as_hardware(self):
+    def kernel(out):
+      g, u = UOp.range(3, 0, AxisType.GLOBAL), UOp.range(2, 0, AxisType.UPCAST)
+      idx = g*2+u
+      return out[idx].store(idx*3+7).end(g, u).sink(arg=KernelInfo(opts_to_apply=()))
+    out = Tensor.full((6,), -1, device="PYTHON").contiguous().realize()
+    self.assertEqual(out.custom_kernel(fxn=kernel)[0].tolist(), [i*3+7 for i in range(6)])
 
   def test_max_sizes_none(self):
     self._check_grouped_dims("gidx", (2,3,4), None, False, [2,3,4])

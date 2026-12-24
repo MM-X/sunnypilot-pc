@@ -18,6 +18,9 @@
     margin: 0;
     padding: 0;
   }
+  :focus {
+    outline: none;
+  }
   html, body {
     color: #f0f0f5;
     margin: 0;
@@ -83,9 +86,6 @@
     user-select: none;
     cursor: pointer;
   }
-  input {
-    outline: none;
-  }
   #graph svg {
     width: 100%;
     height: 100%;
@@ -102,18 +102,18 @@
     fill: #FFD700;
     stroke: #B8860B;
   }
-  g.tag.collapsed circle {
+  g.tag.collapsed circle, g.tag.collapsed rect {
     fill: #5CD68D;
     stroke: #4a4b57;
   }
-  g.tag.expanded circle {
+  g.tag.expanded circle, g.tag.expanded rect {
     fill: #9FDDE6;
     stroke: #4a4b57;
   }
   g.port circle {
     fill: #b3dcc2;
   }
-  g.tag circle, #edge-labels circle {
+  g.tag circle, g.tag rect, #edge-labels circle {
     stroke-width: 0.8;
   }
   g.tag text, #edge-labels text {
@@ -135,8 +135,8 @@
     stroke-width: 0.7;
     stroke-linejoin: miter;
   }
-  .label :is(text, p) {
-    font-weight: 350;
+  .label text {
+    font-weight: 300;
   }
   g.node rect {
     stroke-width: 1.4;
@@ -144,6 +144,12 @@
   }
   g.overlay rect {
     fill: rgba(26, 27, 38, 0.5);
+  }
+  g.err rect {
+    stroke: #ff2e2e;
+  }
+  g.err tspan {
+    fill: #9aa5ce;
   }
   .edgePath {
     fill: none;
@@ -155,6 +161,13 @@
   }
   g.label rect.bg.highlight {
     fill: #5f0059;
+  }
+  .uir-ref {
+    cursor: pointer;
+    color: #a0a6b8;
+  }
+  .uir-ref.highlight {
+    background-color: #3d425c;
   }
   #insts .line {
     display: flex;
@@ -201,7 +214,7 @@
     position: relative;
     height: 100%;
   }
-  .metadata > * + *, .info > * + *, .rewrite-container > * + *, .ctx-list > * + * {
+  .metadata > * + *, .info > * + *, .ctx-list > * + * {
     margin-top: 12px;
   }
   ul > * + *, .args > * + * {
@@ -215,17 +228,27 @@
   #profiler, #custom {
     flex: 1 1 auto;
     min-width: 0;
-    width: 100%;
     height: calc(100% - 50px);
     margin-top: 50px;
+    margin-left: 15%;
+    margin-right: 20%;
     overflow-y: auto;
     overflow-x: hidden;
     scrollbar-gutter: stable;
+  }
+  #custom {
+    margin-inline: 0;
+  }
+  #profiler {
+    position: absolute;
+    inset: 0 0 auto;
+    width: auto;
   }
   .ctx-list-parent {
     width: 15%;
     padding-top: 50px;
     border-right: 1px solid #4a4b56;
+    left: 0;
   }
   .ctx-list, .metadata {
     width: 100%;
@@ -237,6 +260,7 @@
     width: 20%;
     border-left: 1px solid #4a4b56;
     margin-left: auto;
+    right: 0;
   }
   .resize-handle {
     position: absolute;
@@ -258,7 +282,6 @@
     gap: 8px;
   }
   .btn {
-    outline: none;
     background-color: #1a1b26;
     border: 1px solid #4a4b56;
     color: #f0f0f5;
@@ -269,13 +292,16 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    text-decoration: none;
   }
   .btn:hover {
     background-color: #2a2b36;
   }
   .collapsed .container {
     display: none;
+  }
+  .collapsed #profiler {
+    margin-left: 0;
+    margin-right: 0;
   }
   .rewrite-list {
     display: flex;
@@ -294,6 +320,14 @@
     padding: 8px;
   }
   pre.full-height code.hljs {
+    max-height: none;
+  }
+  .source-node pre {
+    height: 100%;
+    font: 14px/16px monospace;
+  }
+  .source-node code.hljs {
+    height: 100%;
     max-height: none;
   }
   #progress-message {
@@ -363,9 +397,6 @@
   tr.main-row > td {
     padding: 8px 12px;
   }
-  td.Instruction {
-    font-family: monospace;
-  }
   thead {
     position: sticky;
     top: 0;
@@ -403,7 +434,7 @@
   <div class="main-container">
     <div class="floating-container">
       <button class="btn collapse-btn">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20"><path d="M15 19l-7-7 7-7"/></svg>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="20"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 4v16M16 4v16"/></svg>
       </button>
       <button class="btn" id="zoom-to-fit-btn" aria-label="Fit graph">
         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" width="20">

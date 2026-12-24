@@ -16,6 +16,9 @@ else:
     def retained(self):
       setattr(self, 'retain', True)
       return self
+    def own(self):
+      msg("retain")(self)
+      return self.retained()
 
 def returns_retained(f): return functools.wraps(f)(lambda *args, **kwargs: f(*args, **kwargs).retained())
 
@@ -23,6 +26,7 @@ lib = ctypes.CDLL(ctypes.util.find_library('objc'))
 lib.sel_registerName.restype = id_
 getsel = functools.cache(lib.sel_registerName)
 lib.objc_getClass.restype = id_
+lib.objc_autoreleasePoolPush.restype, lib.objc_autoreleasePoolPop.argtypes = ctypes.c_void_p, [ctypes.c_void_p]
 dispatch_data_create = ctypes.CDLL("/usr/lib/libSystem.dylib").dispatch_data_create
 dispatch_data_create.restype = id_
 dispatch_data_create = returns_retained(dispatch_data_create)
@@ -65,7 +69,7 @@ else:
     def _addmeth(cls, m, clsmeth=False):
       nm = m[0].strip(':').replace(':', '_')
       if clsmeth: setattr(cls, nm, classmethod(msg(m[0], cls if m[1] == 'instancetype' else m[1],
-                                                   [cls if a == 'instancetype' else a for a in m[2]], *m[3:], clsmeth=True))) # type: ignore[misc]
+                                                   [cls if a == 'instancetype' else a for a in m[2]], *m[3:], clsmeth=True)))
       else: setattr(cls, nm, msg(m[0], cls if m[1] == 'instancetype' else m[1], [cls if a == 'instancetype' else a for a in m[2]], *m[3:]))
 
 class Spec(id_, metaclass=MetaSpec):

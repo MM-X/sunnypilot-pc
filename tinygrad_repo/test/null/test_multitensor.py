@@ -1,10 +1,17 @@
 import gc, unittest
-from tinygrad import Tensor, GlobalCounters, dtypes
-from tinygrad.engine.jit import TinyJit
+from tinygrad import Tensor, Device, nn, GlobalCounters, TinyJit, dtypes, UOp
+from tinygrad.uop.ops import Ops
+from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import Context
+from tinygrad.nn.state import get_parameters, get_state_dict
+from test.helpers import needs_devices
+
+devices_4 = (Device.DEFAULT, f"{Device.DEFAULT}:1", f"{Device.DEFAULT}:2", f"{Device.DEFAULT}:3")
+devices_2, devices_3 = devices_4[:2], devices_4[:3]
 
 class TestMultiRamUsage(unittest.TestCase):
   def setUp(self):
+    self.enterContext(Context(DEV="NULL"))
     gc.collect()
     self.baseline = GlobalCounters.mem_used
     self.baseline_per_device = dict(GlobalCounters.mem_used_per_device)
@@ -55,17 +62,17 @@ class TestMultiRamUsage(unittest.TestCase):
 
   def test_sharded_memory_replicated_const(self):
     devices_4 = tuple(f"NULL:{i+1}" for i in range(4))
-    X = Tensor.ones(256).realize()
+    X = Tensor.ones(256, buffer=False).realize()
     self.assertUsed(0)
     X.shard_(devices_4).realize()
-    self.assertUsed(256 * 4 * 4)  # TODO: can be zero
+    self.assertUsed(0)
 
   def test_sharded_memory_axis_const(self):
     devices_4 = tuple(f"NULL:{i+1}" for i in range(4))
-    X = Tensor.ones(256).realize()
+    X = Tensor.ones(256, buffer=False).realize()
     self.assertUsed(0)
     X.shard_(devices_4, axis=0).realize()
-    self.assertUsed(256 * 4)  # TODO: can be zero
+    self.assertUsed(0)
 
   def test_zeros_per_device(self):
     _ = Tensor.zeros(self.N, self.N, device="NULL").contiguous().realize()
@@ -120,8 +127,6 @@ class TestMultiRamUsage(unittest.TestCase):
       return x, w1, w2
 
     def run_layers(n_layers):
-      GlobalCounters.reset()
-
       @TinyJit
       def f(x, w1, w2):
         for _ in range(n_layers):
@@ -133,8 +138,10 @@ class TestMultiRamUsage(unittest.TestCase):
         r = f(*a)
         del a, r
 
-      gc.collect()
-      return GlobalCounters.mem_used
+      # get the data itself. cmdbuf memory might grow a bit
+      linked = next(iter(f.captured._linears.values()))[0]
+      bufs = [u.buffer for u in linked.toposort(enter_calls=True) if u.op is Ops.BUFFER and u.addrspace is AddrSpace.GLOBAL]
+      return sum(b.nbytes for b in {b for mb in bufs for b in getattr(mb, "bufs", [mb])} if not b.options.cpu_access)
 
     mem_2 = run_layers(2)
     mem_4 = run_layers(4)
@@ -181,17 +188,22 @@ class TestMultiScalarALU(unittest.TestCase):
     @functools.cache
     def _fxn(x_p, device):
       t = Tensor(x_p, device=device)
-      inner = Tensor(t.uop.src[0]) if t.uop.op is Ops.MULTI else t
+      inner = Tensor(t.uop.src[0]) if t.uop.op is Ops.UNSHARD else t
       return (inner.sum(),)
     param = x.as_param(0)
     fxn = _fxn(param.uop, x.device)
-    per_dev_scalar = Tensor(fxn[0].uop.call(x.uop).gettuple(0))
+    per_dev_scalar = Tensor(fxn[0].uop.call_with_output(x.uop))
     result = x * per_dev_scalar
     self.assertEqual(result.shape, (4, 4))
     self.assertEqual(result.uop.axis, 0)
     result.realize()
 
 class TestMultiAxis(unittest.TestCase):
+  def test_mselect_ends_device_range(self):
+    buf = UOp.alloc((8,), dtypes.float, device=("NULL", "NULL:1"))
+    self.assertTrue(buf.ranges)
+    self.assertFalse(buf.mselect(1).ranges)
+
   def test_reshape_shard_invalid(self):
     devices = ("NULL:0", "NULL:1")
     t = Tensor.ones(4, 3).shard(devices, axis=0)
@@ -204,6 +216,12 @@ class TestMultiAxis(unittest.TestCase):
     self.assertEqual(t.reshape(2, 16).uop.axis, 0)
     self.assertEqual(t.reshape(2, 2, 8).uop.axis, 0)
 
+  def test_uop_shard_axis_none(self):
+    devices = ("NULL:0", "NULL:1")
+    u = Tensor.ones(8).contiguous().realize().uop
+    self.assertIsNone(u.shard(devices).axis)
+    self.assertEqual(u.shard(devices, 0).axis, 0)
+
   def test_empty_like_sharded(self):
     t = Tensor.ones(4, 8).shard(("NULL:0", "NULL:1"), axis=0)
     e = t.empty_like()
@@ -211,6 +229,137 @@ class TestMultiAxis(unittest.TestCase):
     self.assertEqual(e.device, t.device)
     self.assertEqual(e.uop.axis, 0)
     self.assertTrue(e.uop.has_buffer_identity())
+    self.assertEqual(t.empty_like(device=tuple(f"NULL:{i}" for i in range(4))).shape, t.shape)
+
+  def test_symbolic_reshape_shard_axis(self):
+    rows = UOp.variable("rows", 1, 4).bind(3)
+    x = Tensor.empty(4, 2).shard(("NULL:1", "NULL:2"), axis=1)[:rows]
+    self.assertEqual(x.reshape(rows, 1, 2).uop.axis, 2)
+
+class TestMultiTensor(unittest.TestCase):
+  def test_shard_like(self):
+    X = Tensor.ones(256).shard(devices_2, 0)
+    Y = Tensor.zeros(256).shard_like(X)
+    self.assertEqual(Y.device, X.device)
+    self.assertEqual(Y.uop.axis, 0)
+    # also test with axis=None
+    X2 = Tensor.ones(256).shard(devices_2, axis=None)
+    Y2 = Tensor.zeros(256).shard_like(X2)
+    self.assertEqual(Y2.device, X2.device)
+    self.assertEqual(Y2.uop.axis, None)
+    # test with single device
+    X3 = Tensor.ones(256)
+    Y3 = Tensor.zeros(256).shard_like(X3)
+    self.assertEqual(Y3.device, X3.device)
+    # cannot shard_like multi unless it's a no-op
+    X4 = Tensor.ones(256).shard(devices_2, 0)
+    Y4 = Tensor.ones(256).shard(devices_2, 0).shard_like(X4)
+    self.assertEqual(Y4.device, X4.device)
+    self.assertEqual(Y4.uop.axis, 0)
+    with self.assertRaises(RuntimeError):
+      Tensor.ones(256).shard(devices_2, None).shard_like(X4)
+
+  def test_shard_not_multiple(self):
+    X = Tensor.ones(256).contiguous().realize()
+    with self.assertRaises(RuntimeError):
+      X.shard_(devices_3, 0)
+
+  def test_shard_reshape_cross_boundary(self):
+    X = Tensor.ones(5, 4).contiguous().realize().shard(devices_2, 1)
+    with self.assertRaises(RuntimeError): X.reshape(10, 2).uop.axis
+
+  @needs_devices(4)
+  def test_bn_ast_on_devices(self):
+    t = Tensor.empty((16, 64, 112, 112)).shard(devices_4, axis=0)
+    bn = nn.BatchNorm2d(64)
+    for p in get_parameters(bn): p.shard_(devices_4).realize()
+
+    out = bn(t)
+    scheds = [call for call in out.schedule_linear().src if call.src[0].op is not Ops.STORE and set(call.device) <= set(devices_4)]
+    self.assertEqual(set(scheds[0].device), set(devices_4), "should have ast on each shard device")
+    self.assertEqual(len(set(s.src[0] for s in scheds)), 1)
+
+  def test_init_rand_with_multiple_devices_fail(self):
+    # init rand with multi device is not allowed
+    with self.assertRaises(ValueError):
+      Tensor.rand(256, device=devices_2)
+
+  def test_rand_like_from_alu(self):
+    a = Tensor.ones(4, 4).shard(devices_4, axis=0)
+    aa = a + a
+    self.assertEqual(aa.device, devices_4)
+    self.assertEqual(aa.uop.axis, 0)
+    raa = aa.rand_like()
+    self.assertEqual(raa.device, devices_4)
+    self.assertEqual(raa.uop.axis, 0)
+
+    b = Tensor.empty(4, 4).shard(devices_4, axis=None)
+    ab = a + b
+    self.assertEqual(ab.device, devices_4)
+    self.assertEqual(ab.uop.axis, 0)
+    rab = ab.rand_like()
+    self.assertEqual(rab.device, devices_4)
+    self.assertEqual(rab.uop.axis, 0)
+
+  def test_rand_like_none_shard(self):
+    t = Tensor.empty((16, 16)).shard(devices_2)
+    t2 = Tensor.rand_like(t)
+    self.assertEqual(t.shape, t2.shape)
+    self.assertEqual(t.device, t2.device)
+    self.assertEqual(t.dtype, t2.dtype)
+    self.assertEqual(t.uop.axis, t2.uop.axis)
+
+  def test_rand_like_arg_dtype(self):
+    t = Tensor.empty((16, 16), dtype=dtypes.int32).shard(devices_2, axis=1)
+    t2 = Tensor.rand_like(t, dtype=dtypes.float32)
+    self.assertEqual(t.dtype, dtypes.int32)
+    self.assertEqual(t2.dtype, dtypes.float32)
+
+  def test_rand_like_arg_device(self):
+    # axis=None
+    t = Tensor.empty((16, 16)).shard(devices_2, axis=None)
+    with self.assertRaises(RuntimeError):
+      Tensor.rand_like(t, device=devices_4[2:])
+
+    # axis=1
+    t = Tensor.empty((16, 16)).shard(devices_2, axis=1)
+    with self.assertRaises(RuntimeError):
+      Tensor.rand_like(t, device=devices_4[2:])
+
+@needs_devices(4)
+class TestBatchNorm(unittest.TestCase):
+  def test_synced_vs_unsynced_bn(self):
+    from examples.hlb_cifar10 import UnsyncedBatchNorm
+    from tinygrad.nn import BatchNorm2d
+    devices = [f"{Device.DEFAULT}:{i}" for i in range(4)]
+    x = Tensor.ones(8, 8, 8, 8).contiguous().realize().shard(devices, axis=0)
+
+    with Context(TRAINING=1):
+      synced_bn = BatchNorm2d(8)
+      unsynced_bn = UnsyncedBatchNorm(8, num_devices=len(devices))
+
+      for p in get_parameters(synced_bn):
+        p.shard_(devices)
+      for k, p in get_state_dict(unsynced_bn).items():
+        if 'running_mean' in k or 'running_var' in k:
+          p.shard_(devices, axis=0)
+        else:
+          p.to_(devices)
+
+      synced_out = synced_bn(x)
+      synced_si = list(synced_out.schedule_linear().src)
+      unsynced_out = unsynced_bn(x)
+      unsynced_si = list(unsynced_out.schedule_linear().src)
+
+    # TODO: test synced / unsynced batchnorm cross device kernel and copies
+    assert synced_si
+    assert unsynced_si
+
+class TestBackendMultiTensor(unittest.TestCase):
+  def test_shard_invalids_contiguous(self):
+    # every store is Invalid, so none of them should become a (empty) kernel
+    t = Tensor.invalids(8).shard(devices_2, axis=0).contiguous()
+    self.assertEqual(len([c for c in t.schedule_linear().src if c.src[0].op is Ops.SINK]), 1)
 
 if __name__ == '__main__':
   unittest.main()

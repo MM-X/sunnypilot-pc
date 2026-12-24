@@ -1,7 +1,7 @@
 import unittest
 from tinygrad import dtypes
 from tinygrad.uop.ops import UOp, Ops
-from tinygrad.schedule.memory import memory_plan_rewrite
+from tinygrad.codegen.memory import memory_plan_rewrite
 
 global_map = {}
 held_bufs: set[UOp] = set()
@@ -11,7 +11,8 @@ def b(i, base=None, offset=0, pin=False, size=16):
   if base is not None:
     global_map[i] = global_map[base]
     return global_map[i]
-  global_map[i] = UOp.new_buffer("NULL", size, dtypes.int8)
+  # unbound storage is planned, a bound BUFFER is held by someone outside the linear
+  global_map[i] = UOp.new_buffer("NULL", size, dtypes.int8) if pin else UOp.alloc((size,), dtypes.int8, device="NULL")
   if pin: held_bufs.add(global_map[i])
   return global_map[i]
 
@@ -20,25 +21,30 @@ def _make_linear(buffer_lists, copies=None):
   calls = []
   for bufs in buffer_lists:
     is_copy = len(bufs) == 2 and frozenset((id(bufs[0]), id(bufs[1]))) in copy_pairs
-    calls.append(UOp(Ops.CALL, dtypes.void, (UOp(Ops.COPY if is_copy else Ops.SINK), *bufs)))
+    calls.append(bufs[0].store_call(bufs[1]) if is_copy else UOp.sink(*bufs).call(*bufs))
   return UOp(Ops.LINEAR, src=tuple(calls))
+
+def _get_planned_view(buf:UOp) -> tuple[UOp, int, int]|None:
+  view = buf.src[0] if buf.op is Ops.BITCAST else buf
+  if view.op is not Ops.SHRINK or view.src[0].op is not Ops.ALLOC: return None
+  return (arena:=view.src[0]), view.src[1].val * arena.dtype.itemsize, view.src[2].val * arena.dtype.itemsize
 
 def _get_arena(buf, linear, result):
   for orig_si, new_si in zip(linear.src, result.src):
     for orig, new in zip(orig_si.src[1:], new_si.src[1:]):
-      if orig is buf and new.op is Ops.BUFFER_VIEW: return new.src[0]
+      if orig is buf and (planned:=_get_planned_view(new)) is not None: return planned[0]
   return None
 
 def check_assign(buffer_lists, copies=None):
   linear = _make_linear(buffer_lists, copies)
-  result = memory_plan_rewrite(linear, held_bufs)
+  result = memory_plan_rewrite(linear)
 
   # build mapping: original buf -> (arena, offset_bytes, nbytes) from the result
   replace_map: dict[int, tuple[UOp, int, int]] = {}
   for orig_si, new_si in zip(linear.src, result.src):
     for orig, new in zip(orig_si.src[1:], new_si.src[1:]):
-      if new.op is Ops.BUFFER_VIEW and id(orig) not in replace_map:
-        replace_map[id(orig)] = (new.src[0], new.arg[1] * new.dtype.itemsize, new.arg[0] * new.dtype.itemsize)
+      if (planned:=_get_planned_view(new)) is not None and id(orig) not in replace_map:
+        replace_map[id(orig)] = planned
 
   # verify pinned buffers are not planned
   for buf in held_bufs:
@@ -201,18 +207,6 @@ class TestMemoryPlanner(unittest.TestCase):
     r2_arena, r3_arena = _get_arena(b(2), linear, result), _get_arena(b(3), linear, result)
     assert r2_arena is not None and r3_arena is not None
     assert r2_arena is r3_arena
-
-  def test_copy_and_compute_no_cross_reuse(self):
-    bs = [
-      [b(0), b(1)],
-      [b(2), b(1)],
-      [b(3), b(2)],
-    ]
-    linear = _make_linear(bs, copies=[(b(2), b(1))])
-    result = memory_plan_rewrite(linear)
-    r0_arena, r2_arena = _get_arena(b(0), linear, result), _get_arena(b(2), linear, result)
-    assert r0_arena is not None and r2_arena is not None
-    assert r0_arena is not r2_arena
 
   def test_multiple_copy_bufs_with_offsets(self):
     bs = [

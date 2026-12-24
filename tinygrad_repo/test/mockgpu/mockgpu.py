@@ -1,19 +1,80 @@
-import ctypes, ctypes.util, time, os, builtins, fcntl
-from tinygrad.helpers import DEV
-from tinygrad.runtime.support.hcq import FileIOInterface
+import ctypes, time, os, builtins, fcntl, typing, traceback, sys
+from tinygrad.helpers import DEV, dedup, to_tuple, round_up
+from tinygrad.device import Compiled, host_of
+from tinygrad.dtype import dtypes
+from tinygrad.uop.ops import UOp, UPat, Ops, PatternMatcher
+from tinygrad.runtime.support import elf
+from tinygrad.runtime.support.system import FileIOInterface, System
+from tinygrad.runtime.support.hcq2 import HWQueue
+from tinygrad.runtime.autogen import libc
 from test.mockgpu.nv.nvdriver import NVDriver
 from test.mockgpu.amd.amddriver import AMDDriver
 from test.mockgpu.am.amdriver import AMDriver, AMUSBDriver
+from test.mockgpu.qcom.qcomdriver import QCOMDriver
 start = time.perf_counter()
 
-# *** ioctl lib ***
-libc = ctypes.CDLL(ctypes.util.find_library("c"))
-libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
-libc.mmap.restype = ctypes.c_void_p
-
 drivers = [cls() for t in DEV.value if (cls:={"MOCKPCI+AMD": AMDriver, "MOCKKFD+AMD": AMDDriver, "MOCK+AMD": AMDDriver, "MOCKUSB+AMD": AMUSBDriver,
-                                              "MOCK+NV": NVDriver}.get(f"{t.interface}+{t.device}"))]
-tracked_fds = {}
+                                              "MOCK+NV": NVDriver, "MOCK+QCOM": QCOMDriver}.get(f"{t.interface}+{t.device}"))]
+tracked_fds: dict[int, typing.Any] = {}
+
+def mock_callback(fn):
+  @ctypes.CFUNCTYPE(None, ctypes.c_uint64)
+  def callback(addr):
+    try: fn(addr)
+    except BaseException:
+      # ctypes cannot propagate exceptions to the compiled submit/wait loop. Don't leave it waiting on a failed queue.
+      try:
+        traceback.print_exc()
+        sys.stderr.flush()
+      finally: os._exit(1)
+  return callback
+
+@mock_callback
+def mockgpu_doorbell(addr:int): # compiled stores aren't tracked, so the submits report their doorbells
+  for st,en,_,wcb in [x for d in drivers for x in d.tracked_addresses]:
+    if st <= addr < en: wcb(None, addr - st)
+setattr(libc.dll, "mockgpu_doorbell", mockgpu_doorbell)
+
+@ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint64)
+def mockgpu_ioctl(fd:int, req:int, argp:int) -> int: # compiled submits call ioctl directly, bypassing MockFileIOInterface
+  return tracked_fds[fd].ioctl(fd, req, argp)
+setattr(libc.dll, "mockgpu_ioctl", mockgpu_ioctl)
+
+mocked = {t.device for t in DEV.value if t.interface.startswith("MOCK")}
+def hook_doorbells(s:UOp) -> UOp|None:
+  hooks = tuple(UOp.native("mockgpu_doorbell").call(b.after(c).getaddr(host_of(d))) for c in s.toposort() if c.op is Ops.CALL
+                for b in c.src[1:] if b.op is Ops.EXTERN and "doorbell" in str(b.arg.name) and (d:=to_tuple(b.device)[0]).split(":")[0] in mocked)
+  return None if all(h in s.src for h in hooks) else s.replace(src=tuple(dedup(s.src + hooks)))
+Compiled.pm_lower += PatternMatcher([(UPat(Ops.SINK, name="s"), hook_doorbells)])
+
+# compiled submits call ioctl directly: link it to the mock when they load, so the program is the one a device builds
+_link_sym = elf.link_sym
+elf.link_sym = lambda sym, *args: ctypes.cast(mockgpu_ioctl, ctypes.c_void_p).value if sym == "ioctl" and "QCOM" in mocked else _link_sym(sym, *args)
+
+@mock_callback
+def mockgpu_progress(_:int): # compiled spin loops wait on the gpus, which run only when called
+  for d in drivers: d.progress()
+setattr(libc.dll, "mockgpu_progress", mockgpu_progress)
+
+def kick_gpus(body:UOp, loop:UOp, cond:UOp) -> UOp|None: # each iteration of a spin loop runs the gpus, the qcom mock runs them on submit
+  if mocked <= {"QCOM"}: return None
+  kick = UOp.native("mockgpu_progress").call(UOp.const(0, dtypes.uint64).after(body))
+  return None if kick in cond.src else body.backedge(loop, cond.after(kick))
+Compiled.pm_lower += PatternMatcher([(UPat(Ops.BACKEDGE, src=(UPat(name="body"), UPat(name="loop"), UPat(name="cond"))), kick_gpus)])
+
+# this links AMD emulator's kernel back to the original kernel
+def emit_kernel_info(ctx:HWQueue, prg:UOp) -> None:
+  from tinygrad.runtime.ops_amd import AMDComputeQueue, _amd_program_image
+  if isinstance(ctx, AMDComputeQueue):
+    from tinygrad.viz.serve import get_elf_section
+    name = prg.src[0].arg.name.encode() + b"\x00"
+    text = get_elf_section(prg.src[3].arg, ".text").header
+    text_size = text.sh_addr + text.sh_size - _amd_program_image(ctx.devs[0], prg.src[3].arg)[0].entry_point_offset
+    ctx.pkt3(ctx.pm4.PACKET3_NOP, *memoryview(name.ljust(round_up(len(name), 4), b"\x00")).cast("I"), text_size)
+
+HWQueue.q_rewrite = PatternMatcher([
+  (UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="prg"),), allow_any_len=True), emit_kernel_info),
+]) + HWQueue.q_rewrite
 
 original_memoryview = builtins.memoryview
 class TrackedMemoryView:
@@ -33,6 +94,7 @@ class TrackedMemoryView:
     self.mv = self.mv.cast('B').cast(new_type, **kwargs)
     return self
 
+  def __buffer__(self, flags): return self.mv.__buffer__(flags)
   @property
   def nbytes(self): return self.mv.nbytes
   def __len__(self): return len(self.mv)
@@ -43,7 +105,7 @@ def _memoryview(cls, mem):
     addr = ctypes.addressof(mem) if isinstance(mem, ctypes.Array) else mem
     for d in drivers:
       for st,en,rcb,wcb in d.tracked_addresses:
-        if st <= addr <= en: return TrackedMemoryView(mem, rcb, wcb)
+        if st <= addr < en: return TrackedMemoryView(mem, rcb, wcb)
   return original_memoryview(mem)
 class _MockMemoryviewMeta(type):
   def __instancecheck__(cls, instance): return isinstance(instance, (original_memoryview, TrackedMemoryView))
@@ -112,3 +174,5 @@ class MockFileIOInterface(FileIOInterface):
   def readlink(path): raise NotImplementedError()
   @staticmethod
   def eventfd(initval, flags=None): NotImplementedError()
+
+System.lock_memory = lambda addr, size: None # type: ignore[has-type] # nothing dmas from host memory, like MAP_LOCKED in anon_mmap

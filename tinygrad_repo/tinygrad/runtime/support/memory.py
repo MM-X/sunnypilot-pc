@@ -1,6 +1,15 @@
-import collections, functools, dataclasses, enum
-from typing import Any, ClassVar
-from tinygrad.helpers import round_up, getenv
+from __future__ import annotations
+import collections, functools, dataclasses, enum, struct
+from typing import Any
+from tinygrad.helpers import round_up, getenv, to_mv
+
+class MMIOInterface:
+  def __init__(self, addr:int, nbytes:int, fmt='B'): self.mv, self.addr, self.nbytes, self.fmt = to_mv(addr, nbytes).cast(fmt), addr, nbytes, fmt
+  def __len__(self): return self.nbytes // struct.calcsize(self.fmt)
+  def __getitem__(self, k): return (self.mv[k] if self.fmt == 'B' else self.mv[k].tolist()) if isinstance(k, slice) else self.mv[k]
+  def __setitem__(self, k, v): self.mv[k] = v
+  def view(self, offset:int=0, size:int|None=None, fmt=None) -> MMIOInterface:
+    return MMIOInterface(self.addr+offset, (self.nbytes - offset) if size is None else size, fmt=fmt or self.fmt)
 
 class BumpAllocator:
   def __init__(self, size:int, base:int=0, wrap:bool=True): self.size, self.ptr, self.base, self.wrap = size, 0, base, wrap
@@ -28,51 +37,27 @@ class TLSFAllocator:
 
     # self.blocks is more like a linked list, where each entry is a contiguous block.
     self.blocks:dict[int, tuple[int, int|None, int|None, bool]] = {0: (size, None, None, True)} # size, next, prev, is_free
-    if size > 0: self._insert_block(0, size)
+    if size > 0: self._set_free(0, size, True)
 
-  @functools.cache # pylint: disable=method-cache-max-size-none
-  def lv1(self, size): return size.bit_length()
+  def lv(self, size:int) -> tuple[int, int]: return (l1:=size.bit_length()), (size - (1 << (l1 - 1))) >> max(0, l1 - self.l2_cnt)
 
-  @functools.cache # pylint: disable=method-cache-max-size-none
-  def lv2(self, size): return (size - (1 << (size.bit_length() - 1))) // (1 << max(0, size.bit_length() - self.l2_cnt))
-
-  def _insert_block(self, start:int, size:int, prev:int|None=None):
-    if prev is None: prev = self.blocks[start][2]
-    self.storage[self.lv1(size)][self.lv2(size)].append(start)
-    self.lv1_entries[self.lv1(size)] += 1
-    self.blocks[start] = (size, start + size, prev, True)
-    return self
-
-  def _remove_block(self, start:int, size:int, prev:int|None=None):
-    if prev is None: prev = self.blocks[start][2]
-    self.storage[self.lv1(size)][self.lv2(size)].remove(start)
-    self.lv1_entries[self.lv1(size)] -= 1
-    self.blocks[start] = (size, start + size, prev, False)
+  def _set_free(self, start:int, size:int, free:bool):
+    # Free blocks are kept in the bucket of their size, allocated ones are not.
+    l1, l2 = self.lv(size)
+    if free: self.storage[l1][l2].append(start)
+    else: self.storage[l1][l2].remove(start)
+    self.lv1_entries[l1] += 1 if free else -1
+    self.blocks[start] = (size, start + size, self.blocks[start][2], free)
     return self
 
   def _split_block(self, start:int, size:int, new_size:int):
-    nxt = self.blocks[start][1]
-    assert self.blocks[start][3], "block must be free"
-    self._remove_block(start, size)._insert_block(start, new_size)._insert_block(start + new_size, size - new_size, prev=start)
+    # Splits an allocated block into two allocated blocks, the caller gives the unused one back with _set_free.
+    _, nxt, prev, is_free = self.blocks[start]
+    assert not is_free, "block must be allocated"
+    self.blocks[start] = (new_size, start + new_size, prev, False)
+    self.blocks[start + new_size] = (size - new_size, nxt, start, False)
     if nxt in self.blocks: self.blocks[nxt] = (self.blocks[nxt][0], self.blocks[nxt][1], start + new_size, self.blocks[nxt][3])
     return self
-
-  def _merge_right(self, start:int):
-    size, nxt, _, is_free = self.blocks[start]
-    assert is_free, "block must be free"
-
-    while is_free and nxt in self.blocks:
-      if (blk:=self.blocks[nxt])[3] is False: break
-      self._remove_block(start, size)._remove_block(nxt, blk[0])._insert_block(start, size:=size + blk[0])
-      assert self.blocks[start][1] == blk[1]
-      _, nxt, _, _ = self.blocks.pop(nxt)
-
-    if nxt in self.blocks: self.blocks[nxt] = (self.blocks[nxt][0], self.blocks[nxt][1], start, self.blocks[nxt][3])
-
-  def _merge_block(self, start:int):
-    # Go left while blocks are free. Then merge all them right.
-    while (x:=self.blocks[start][2]) is not None and self.blocks[x][3] is True: start = x
-    self._merge_right(start)
 
   def alloc(self, req_size:int, align:int=1) -> int:
     req_size = max(self.block_size, req_size) # at least block size.
@@ -82,28 +67,44 @@ class TLSFAllocator:
     size = round_up(size, (1 << size.bit_length() - self.l2_cnt))
 
     # Search for the smallest block that can fit the requested size. Start with its bucket and go up until any block is found.
-    for l1 in range(self.lv1(size), len(self.storage)):
+    size_l1, size_l2 = self.lv(size)
+    for l1 in range(size_l1, len(self.storage)):
       if self.lv1_entries[l1] == 0: continue
-      for l2 in range(self.lv2(size) if l1 == size.bit_length() else 0, (1 << self.l2_cnt)):
+      for l2 in range(size_l2 if l1 == size_l1 else 0, (1 << self.l2_cnt)):
         if len(self.storage[l1][l2]) > 0:
-          # Block start address.
+          # Block start address. Take the whole block, the unused parts are given back below.
           start = self.storage[l1][l2][0]
           nsize = self.blocks[start][0]
           assert nsize >= size, "block must be larger"
+          self._set_free(start, nsize, False)
 
-          # If request contains alignment, split the block into two parts.
+          # If request contains alignment, give back the unaligned head.
           if (new_start:=round_up(start, align)) != start:
-            self._split_block(start, nsize, new_start - start)
-            start, nsize = new_start, self.blocks[new_start][0]
+            head_size = new_start - start
+            self._split_block(start, nsize, head_size)._set_free(start, head_size, True)
+            start, nsize = new_start, nsize - head_size
 
-          # If the block is larger than the requested size, split it into two parts.
-          if nsize > req_size: self._split_block(start, nsize, req_size)
-          self._remove_block(start, req_size) # Mark the block as allocated.
+          # If the block is larger than the requested size, give back the tail.
+          if nsize > req_size: self._split_block(start, nsize, req_size)._set_free(start + req_size, nsize - req_size, True)
           return start + self.base
     raise MemoryError(f"Can't allocate {req_size} bytes")
 
   def free(self, start:int):
-    self._insert_block(start - self.base, self.blocks[start - self.base][0])._merge_block(start - self.base)
+    start -= self.base
+    size, nxt, prev, _ = self.blocks[start]
+
+    # Merge with the free neighbors. There is at most one on each side, since free blocks are always merged.
+    if nxt in self.blocks and self.blocks[nxt][3]:
+      self._set_free(nxt, nxt_size:=self.blocks[nxt][0], False)
+      del self.blocks[nxt]
+      size, nxt = size + nxt_size, nxt + nxt_size
+    if prev is not None and self.blocks[prev][3]:
+      self._set_free(prev, prev_size:=self.blocks[prev][0], False)
+      del self.blocks[start]
+      start, size = prev, size + prev_size
+
+    if nxt in self.blocks: self.blocks[nxt] = (self.blocks[nxt][0], self.blocks[nxt][1], start, self.blocks[nxt][3])
+    self._set_free(start, size, True)
 
 # Memory Management
 
@@ -170,7 +171,7 @@ class PageTableTraverseContext:
       self.level_up()
 
 class MemoryManager:
-  va_allocator: ClassVar[TLSFAllocator|None] = None
+  va_allocator = TLSFAllocator((1 << 44), base=0x200000000000)
 
   def __init__(self, dev, vram_size:int, boot_size:int, pt_t, va_bits:int, va_shifts:list[int], va_base:int,
                palloc_ranges:list[tuple[int, int]], first_lv:int=0, reserve_ptable=False):
@@ -228,7 +229,6 @@ class MemoryManager:
 
   @classmethod
   def alloc_vaddr(cls, size:int, align=0x1000) -> int:
-    assert cls.va_allocator is not None, "must be set"
     return cls.va_allocator.alloc(size, max((1 << (size.bit_length() - 1)), align))
 
   @functools.cache  # pylint: disable=method-cache-max-size-none
@@ -236,22 +236,21 @@ class MemoryManager:
     self.map_range(va:=self.alloc_vaddr(self.vram_size, self.vram_size), self.vram_size, [(0, self.vram_size)], AddrSpace.PHYS, uncached=uncached)
     return va
 
-  def valloc(self, size:int, align=0x1000, uncached=False, contiguous=False) -> VirtMapping:
+  def valloc(self, size:int, align=0x1000, uncached=False, contiguous=False, zero=False) -> VirtMapping:
     if not getenv("GMMU", 1):
       paddr = self.palloc(size:=round_up(size, 0x1000), align, zero=False)
       return VirtMapping(self.identity_va(uncached) + paddr, size, [(paddr, size)], aspace=AddrSpace.PHYS, uncached=uncached)
 
     # Alloc physical memory and map it to the virtual address
-    va = self.alloc_vaddr(size:=round_up(size, 0x1000), align)
-
+    size = round_up(size, 0x1000)
     if contiguous: paddrs = [(self.palloc(size, zero=True), size)]
     else:
-      # Traverse the PT to find the largest contiguous sizes we need to allocate. Try to allocate the longest segment to reduce TLB pressure.
+      # Try to allocate the longest segment to reduce TLB pressure.
       nxt_range, rem_size, paddrs = 0, size, []
       while rem_size > 0:
         while self.palloc_ranges[nxt_range][0] > rem_size: nxt_range += 1
 
-        try: paddrs += [(self.palloc(try_sz:=self.palloc_ranges[nxt_range][0], self.palloc_ranges[nxt_range][1], zero=False), try_sz)]
+        try: paddrs += [(self.palloc(try_sz:=self.palloc_ranges[nxt_range][0], self.palloc_ranges[nxt_range][1], zero=zero), try_sz)]
         except MemoryError:
           # Move to a smaller size and try again.
           nxt_range += 1
@@ -261,12 +260,11 @@ class MemoryManager:
           continue
         rem_size -= self.palloc_ranges[nxt_range][0]
 
-    return self.map_range(va, size, paddrs, aspace=AddrSpace.PHYS, uncached=uncached)
+    return self.map_range(self.alloc_vaddr(size, align), size, paddrs, aspace=AddrSpace.PHYS, uncached=uncached)
 
   def vfree(self, vm:VirtMapping):
     if not getenv("GMMU", 1): return self.pfree(vm.paddrs[0][0])
 
-    assert self.va_allocator is not None, "must be set"
     self.unmap_range(vm.va_addr, vm.size)
     self.va_allocator.free(vm.va_addr)
     for paddr, _ in vm.paddrs: self.pfree(paddr)
