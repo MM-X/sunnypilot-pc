@@ -123,6 +123,9 @@ class Car:
       self.RI = RI
 
     self.CP.alternativeExperience = 0
+    # legacy panda firmware (e.g. black panda) still disengages on gas press unless this bit is set
+    if not self.params.get_bool("DisengageOnAccelerator"):
+      self.CP.alternativeExperience |= 1  # DISABLE_DISENGAGE_ON_GAS, reserved but echoed by current firmware
     # mads
     set_alternative_experience(self.CP, self.params)
     set_car_specific_params(self.CP, self.CP_SP, self.params)
