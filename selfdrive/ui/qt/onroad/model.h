@@ -11,8 +11,10 @@
 
 #ifdef RK_BUILD
 constexpr int CLIP_MARGIN = 185;
+constexpr float LEAD_UI_SCALE = 0.37f;  // 800x420 vs 2160x1080
 #else
 constexpr int CLIP_MARGIN = 500;
+constexpr float LEAD_UI_SCALE = 1.0f;
 #endif
 constexpr float MIN_DRAW_DISTANCE = 10.0;
 constexpr float MAX_DRAW_DISTANCE = 100.0;

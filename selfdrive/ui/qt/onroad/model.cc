@@ -223,10 +223,10 @@ void ModelRenderer::drawLeadStatusAtPosition(QPainter &painter,
     int chevron_data = std::atoi(Params().get("ChevronInfo").c_str());
 
     // Calculate chevron size (same logic as drawLead)
-    float sz = std::clamp((25 * 30) / (d_rel / 3 + 30), 15.0f, 30.0f) * 2.35;
+    float sz = std::clamp((25 * 30) / (d_rel / 3 + 30), 15.0f, 30.0f) * 2.35 * LEAD_UI_SCALE;
 
     QFont content_font = painter.font();
-    content_font.setPixelSize(35);
+    content_font.setPixelSize(static_cast<int>(35 * LEAD_UI_SCALE + 0.5f));
     content_font.setBold(true);
     painter.setFont(content_font);
 
@@ -280,18 +280,20 @@ void ModelRenderer::drawLeadStatusAtPosition(QPainter &painter,
     }
 
     // Text box dimensions
-    float str_w = 150;  // Width of text area
-    float str_h = 45;   // Height per line
+    float str_w = 150 * LEAD_UI_SCALE;  // Width of text area
+    float str_h = 45 * LEAD_UI_SCALE;   // Height per line
 
     // Position text below chevron, centered horizontally
     float text_x = chevron_pos.x() - str_w / 2;
-    float text_y = chevron_pos.y() + sz + 15;
+    float text_y = chevron_pos.y() + sz + 15 * LEAD_UI_SCALE;
 
     // Clamp to screen bounds
-    text_x = std::clamp(text_x, 10.0f, (float)width - str_w - 10);
+    float margin = 10 * LEAD_UI_SCALE;
+    text_x = std::clamp(text_x, margin, (float)width - str_w - margin);
 
     // Shadow offset
-    QPoint shadow_offset(2, 2);
+    const int shadow_px = static_cast<int>(2 * LEAD_UI_SCALE + 0.5f);
+    QPoint shadow_offset(shadow_px, shadow_px);
 
     // Draw each line of text with shadow
     for (int i = 0; i < text_lines.size(); ++i) {
@@ -357,7 +359,7 @@ void ModelRenderer::drawLead(QPainter &painter, const cereal::RadarState::LeadDa
     fillAlpha = (int)(fmin(fillAlpha, 255));
   }
 
-  float sz = std::clamp((25 * 30) / (d_rel / 3 + 30), 15.0f, 30.0f) * 2.35;
+  float sz = std::clamp((25 * 30) / (d_rel / 3 + 30), 15.0f, 30.0f) * 2.35 * LEAD_UI_SCALE;
   float x = std::clamp<float>(vd.x(), 0.f, surface_rect.width() - sz / 2);
   float y = std::min<float>(vd.y(), surface_rect.height() - sz * 0.6);
 
