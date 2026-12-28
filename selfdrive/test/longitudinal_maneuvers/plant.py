@@ -2,7 +2,7 @@
 import time
 import numpy as np
 
-from cereal import log
+from cereal import log, custom
 import cereal.messaging as messaging
 from openpilot.common.realtime import Ratekeeper, DT_MDL
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
@@ -51,7 +51,7 @@ class Plant:
     from opendbc.car.honda.values import CAR
     from opendbc.car.honda.interface import CarInterface
 
-    self.planner = LongitudinalPlanner(CarInterface.get_non_essential_params(CAR.HONDA_CIVIC), init_v=self.speed)
+    self.planner = LongitudinalPlanner(CarInterface.get_non_essential_params(CAR.HONDA_CIVIC), custom.CarParamsSP.new_message(), init_v=self.speed)
 
   @property
   def current_time(self):
@@ -105,6 +105,7 @@ class Plant:
     # this is to ensure lead policy is effective when model
     # does not predict slowdown in e2e mode
     position = log.XYZTData.new_message()
+    position.t = ModelConstants.T_IDXS
     position.x = [float(x) for x in (self.speed + 0.5) * np.array(ModelConstants.T_IDXS)]
     model.modelV2.position = position
     model.modelV2.action.desiredAcceleration = float(self.acceleration + 0.1)

@@ -15,6 +15,9 @@ MAX_LATERAL_JERK = 5.0  # m/s^3
 MAX_LATERAL_ACCEL_NO_ROLL = 3.0  # m/s^2
 
 
+def should_stop(v_ego: float, a_target: float) -> bool:
+  return bool(v_ego < 0.3 and a_target < 0.1)
+
 def clamp(val, min_val, max_val):
   clamped_val = float(np.clip(val, min_val, max_val))
   return clamped_val, clamped_val != val
@@ -47,14 +50,14 @@ def get_accel_from_plan(speeds, accels, t_idxs, action_t=DT_MDL, vEgoStopping=0.
     if action_t < MIN_STABLE_DELAY:
       v_target = v_now + (action_t / MIN_STABLE_DELAY) * (np.interp(MIN_STABLE_DELAY, t_idxs, speeds) - v_now)
     else:
-      v_target = np.interp(action_t + MIN_STABLE_DELAY, t_idxs, speeds)
-      v_now = np.interp(MIN_STABLE_DELAY, t_idxs, speeds)
-    a_target = (v_target - v_now) / (action_t)
+      v_target = np.interp(action_t, t_idxs, speeds)
+    a_target = 2 * (v_target - v_now) / action_t - a_now
   else:
     v_now = 0.0
-    v_target = 0.0
     a_target = 0.0
-  should_stop = (v_now < vEgoStopping and a_target < 0.1)
+  # keep the legacy tuple shape for existing callers
+  stop_v = v_now if action_t < MIN_STABLE_DELAY else np.interp(MIN_STABLE_DELAY, t_idxs, speeds) if len(speeds) == len(t_idxs) else 0.0
+  should_stop = (stop_v < vEgoStopping and a_target < 0.1)
   return a_target, should_stop
 
 def curv_from_psis(psi_target, psi_rate, vego, action_t):
