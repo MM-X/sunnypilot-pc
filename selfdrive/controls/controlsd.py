@@ -100,8 +100,8 @@ class Controls(ControlsExt, ModelStateBase):
 
       self.LaC.extension.update_model_v2(self.sm['modelV2'])
 
-      # ponytail: PC has no lagd running; fallback to CP.steerActuatorDelay + 0.2 (lagd initial_lag)
-      self.lat_delay = (self.CP.steerActuatorDelay + 0.2) if PC else get_lat_delay(self.params, self.sm["liveDelay"].lateralDelay)
+      # ponytail: PC has no lagd running; use the mainline VW steerActuatorDelay directly
+      self.lat_delay = self.CP.steerActuatorDelay if PC else get_lat_delay(self.params, self.sm["liveDelay"].lateralDelay)
       self.LaC.extension.update_lateral_lag(self.lat_delay)
 
     long_plan = self.sm['longitudinalPlan']

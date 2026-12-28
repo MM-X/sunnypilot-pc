@@ -409,8 +409,8 @@ def main(demo=False):
     frame_id = sm["roadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
     if sm.frame % 60 == 0:
-      # ponytail: PC has no lagd running; fallback to CP.steerActuatorDelay + 0.2 (lagd initial_lag)
-      model.lat_delay = (CP.steerActuatorDelay + 0.2) if PC else get_lat_delay(params, sm["liveDelay"].lateralDelay)
+      # ponytail: PC has no lagd running; use the mainline VW steerActuatorDelay directly
+      model.lat_delay = CP.steerActuatorDelay if PC else get_lat_delay(params, sm["liveDelay"].lateralDelay)
     lat_delay = model.lat_delay + LAT_SMOOTH_SECONDS
     if sm.updated["liveCalibration"] and sm.seen['roadCameraState'] and sm.seen['deviceState']:
       device_from_calib_euler = np.array(sm["liveCalibration"].rpyCalib, dtype=np.float32)

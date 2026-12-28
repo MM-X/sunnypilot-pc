@@ -61,7 +61,7 @@ class CarInterface(CarInterfaceBase):
         ret.flags |= VolkswagenFlags.KOMBI_PRESENT.value
 
     # Global lateral tuning defaults, can be overridden per-vehicle
-
+    # steerActuatorDelay: lateral actuator delay used by modeld/planner (lat_action_t)
     ret.steerLimitTimer = 0.4
     if ret.flags & VolkswagenFlags.PQ:
       ret.steerActuatorDelay = 0.2
@@ -85,11 +85,12 @@ class CarInterface(CarInterfaceBase):
         ret.minEnableSpeed = 4.5
 
     ret.pcmCruise = not ret.openpilotLongitudinalControl
+    # longitudinal actuator delay used by modeld/planner (long_action_t / action_t)
+    ret.longitudinalActuatorDelay = 0.15
     ret.stopAccel = -0.55
     ret.vEgoStarting = 0.1
     ret.vEgoStopping = 0.2
     ret.autoResumeSng = ret.minEnableSpeed == -1
-    ret.longitudinalActuatorDelay = 0.35
 
     CAN = CanBus(fingerprint=fingerprint)
     if CAN.pt >= 4:
